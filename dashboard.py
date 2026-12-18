@@ -1,19 +1,34 @@
+"""FileWatch Security Dashboard (Week 4).
 
-import hashlib
-import json
+Run with:  python -m streamlit run dashboard.py
+"""
+
+from datetime import date, timedelta
 from pathlib import Path
 from datetime import datetime
 
+import pandas as pd
 import streamlit as st
 
 import integrity
+import reports
 
 
 BASE_DIR = Path(__file__).resolve().parent
 TEST_FOLDER = BASE_DIR / "test_folder"
 BASELINE_FILE = BASE_DIR / "baseline.json"
-LOG_FILE = BASE_DIR / "security.log"
+APP_LOG_FILE = BASE_DIR / "filewatch.log"
+DB_FILE = BASE_DIR / "events.db"
+REPORTS_DIR = BASE_DIR / "reports"
+KEY_FILE = BASE_DIR / ".filewatch.key"
 CONFIG = integrity.load_config(BASE_DIR / "config.json")
+
+TYPE_COLORS = {
+    "NEW": "#f59e0b",
+    "MODIFIED": "#ef4444",
+    "DELETED": "#a855f7",
+    "BASELINE TAMPERED": "#ec4899",
+}
 
 
 st.set_page_config(
@@ -34,6 +49,10 @@ h1, h2, h3 {
     color: #ffffff;
 }
 
+[data-testid="stMetricLabel"] p {
+    color: #94a3b8;
+}
+
 [data-testid="stMetric"] {
     background-color: #172238;
     padding: 18px;
@@ -45,7 +64,7 @@ h1, h2, h3 {
     color: #60a5fa;
 }
 
-div.stButton > button {
+div.stButton > button, div.stDownloadButton > button {
     background-color: #2563eb;
     color: white;
     border-radius: 8px;
@@ -53,7 +72,7 @@ div.stButton > button {
     padding: 8px 18px;
 }
 
-div.stButton > button:hover {
+div.stButton > button:hover, div.stDownloadButton > button:hover {
     background-color: #1d4ed8;
     color: white;
 }
@@ -61,327 +80,272 @@ div.stButton > button:hover {
 """, unsafe_allow_html=True)
 
 
-def hash_file(path):
-    sha256 = hashlib.sha256()
+# ==============================
+# DATA LOADING
+# ==============================
+
+def load_history():
+    """Sync filewatch.log into SQLite, then return (all events, log messages)."""
+
+    messages = []
 
     try:
-        with open(path, "rb") as file:
-            while chunk := file.read(4096):
-                sha256.update(chunk)
+        reports.import_log(DB_FILE, APP_LOG_FILE)
+        _, messages = reports.parse_log(APP_LOG_FILE)
+        events = reports.query_events(DB_FILE)
 
-        return sha256.hexdigest()
+    except Exception as error:
+        st.warning(f"Could not read the event history: {error}")
+        events = []
 
-    except OSError:
+    return events, messages
+
+
+def current_file_status():
+    """Compare the folder right now with the baseline (like `python main.py check`)."""
+
+    try:
+        baseline = integrity.load_baseline(BASELINE_FILE)
+    except (OSError, ValueError):
+        baseline = {}
+
+    current = integrity.build_snapshot(TEST_FOLDER, CONFIG["ignore"])
+
+    if current is None:
         return None
 
+    changes = integrity.compare(baseline, current)
+    status = {p: "SAFE" for p in current}
+    status.update({p: "NEW" for p in changes["added"]})
+    status.update({p: "MODIFIED" for p in changes["modified"]})
+    status.update({p: "DELETED" for p in changes["deleted"]})
 
-def load_baseline():
+    rows = []
+    for path, state in sorted(status.items()):
+        info = current.get(path) or baseline.get(path) or {}
+        rows.append({
+            "File": path,
+            "Status": state,
+            "Severity": reports.severity_of(state) if state != "SAFE" else "SAFE",
+            "Size (bytes)": info.get("size"),
+            "Current SHA-256": current[path]["hash"] if path in current else "N/A",
+        })
+
+    return rows
+
+
+def baseline_signature():
     try:
-        with open(BASELINE_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-
-        if not isinstance(data, dict):
-            return {}
-
-        # Week 2 baseline stores {"hash", "size", "mtime"}; Week 1 stored the hash only.
-        return {
-            name: value["hash"] if isinstance(value, dict) else value
-            for name, value in data.items()
-        }
-
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def scan_files():
-    files = {}
-
-    if not TEST_FOLDER.is_dir():
-        return None
-
-    for path in sorted(TEST_FOLDER.rglob("*")):
-        relative = path.relative_to(TEST_FOLDER).as_posix()
-
-        if path.is_file() and not integrity.is_ignored(relative, CONFIG["ignore"]):
-            file_hash = hash_file(path)
-
-            if file_hash is not None:
-                files[relative] = file_hash
-
-    return files
-
-
-def get_severity(event):
-    if event in ("MODIFIED", "DELETED"):
-        return "HIGH"
-
-    if event == "NEW":
-        return "MEDIUM"
-
-    return "SAFE"
-
-
-def analyze_files(baseline, current):
-    results = {}
-
-    for name, current_hash in current.items():
-
-        if name not in baseline:
-            status = "NEW"
-
-        elif current_hash != baseline[name]:
-            status = "MODIFIED"
-
-        else:
-            status = "SAFE"
-
-        results[name] = {
-            "File": name,
-            "Status": status,
-            "Severity": get_severity(status),
-            "Current SHA-256": current_hash
-        }
-
-    for name in baseline:
-        if name not in current:
-            results[name] = {
-                "File": name,
-                "Status": "DELETED",
-                "Severity": "HIGH",
-                "Current SHA-256": "N/A"
-            }
-
-    return list(results.values())
-
-
-def load_events():
-    events = []
-
-    try:
-        with open(LOG_FILE, "r", encoding="utf-8") as file:
-
-            for line in file:
-                parts = line.strip().split(" | ")
-
-                if len(parts) < 3:
-                    continue
-
-                old_hash = "N/A"
-                new_hash = "N/A"
-
-                for field in parts[3:]:
-
-                    if field.startswith("OLD_SHA256="):
-                        old_hash = field.replace(
-                            "OLD_SHA256=", "", 1
-                        )
-
-                    elif field.startswith("NEW_SHA256="):
-                        new_hash = field.replace(
-                            "NEW_SHA256=", "", 1
-                        )
-
-                events.append({
-                    "Time": parts[0],
-                    "Event": parts[1],
-                    "File": parts[2],
-                    "Severity": get_severity(parts[1]),
-                    "Old SHA-256": old_hash,
-                    "New SHA-256": new_hash
-                })
-
+        key = integrity.load_or_create_key(KEY_FILE)
+        return integrity.verify_baseline(BASELINE_FILE, key)
     except OSError:
-        pass
+        return "unknown"
 
-    return events
+
+events, messages = load_history()
+df = pd.DataFrame(events, columns=["time", "event", "file", "severity", "old_hash", "new_hash"])
 
 
 # ==============================
-# DASHBOARD HEADER
+# HEADER
 # ==============================
 
 st.title("🛡️ FileWatch")
 st.subheader("File Integrity Monitoring Dashboard")
 
 st.caption(
-    "Real-time visibility into file integrity, "
-    "security events, and SHA-256 evidence."
+    "Change history, integrity reports and SHA-256 evidence "
+    "from filewatch.log."
 )
-
-st.divider()
 
 if st.button("🔄 Refresh Dashboard"):
     st.rerun()
 
+signature = baseline_signature()
+
+if signature == "tampered":
+    st.error("🚨 CRITICAL: baseline.json was modified outside FileWatch. Results cannot be trusted.")
+elif signature == "missing":
+    st.warning("⚠️ Baseline is not signed yet. Run: python main.py baseline")
+else:
+    st.success("🔐 Baseline HMAC signature is valid.")
+
 
 # ==============================
-# LOAD DATA
+# SIDEBAR FILTERS (SQLite)
 # ==============================
 
-baseline = load_baseline()
-current_files = scan_files()
-events = load_events()
+st.sidebar.header("🔎 Filters")
 
-if current_files is None:
+if df.empty:
+    first_day = last_day = date.today()
+else:
+    first_day = df["time"].min().date()
+    last_day = df["time"].max().date()
+
+date_range = st.sidebar.date_input(
+    "Date range",
+    value=(max(first_day, last_day - timedelta(days=30)), last_day),
+    min_value=first_day,
+    max_value=max(last_day, date.today()),
+)
+
+selected_types = st.sidebar.multiselect(
+    "Change type",
+    reports.EVENT_TYPES,
+    default=reports.EVENT_TYPES,
+)
+
+file_search = st.sidebar.text_input("File name contains")
+
+start, end = (date_range if isinstance(date_range, tuple) and len(date_range) == 2
+              else (first_day, last_day))
+
+filtered = pd.DataFrame(
+    reports.query_events(DB_FILE, start, end, selected_types or None, file_search or None)
+    if DB_FILE.exists() else [],
+    columns=df.columns,
+)
+
+st.sidebar.caption(f"Showing {len(filtered)} of {len(df)} events")
+
+
+# ==============================
+# CURRENT FILE STATUS
+# ==============================
+
+st.divider()
+st.subheader("📁 Current Integrity Status")
+
+file_rows = current_file_status()
+
+if file_rows is None:
     st.error("Test folder does not exist. Please check your project.")
-    st.stop()
-
-file_results = analyze_files(baseline, current_files)
-
-
-# ==============================
-# FILE METRICS
-# ==============================
-
-safe_count = sum(
-    item["Status"] == "SAFE" for item in file_results
-)
-
-modified_count = sum(
-    item["Status"] == "MODIFIED" for item in file_results
-)
-
-new_count = sum(
-    item["Status"] == "NEW" for item in file_results
-)
-
-deleted_count = sum(
-    item["Status"] == "DELETED" for item in file_results
-)
-
-
-if modified_count > 0 or deleted_count > 0:
-    st.error("⚠️ HIGH SEVERITY: File changes detected!")
-
-elif new_count > 0:
-    st.warning("⚠️ MEDIUM SEVERITY: New files detected.")
-
 else:
-    st.success("✅ All monitored baseline files are unchanged.")
+    status_counts = pd.Series([r["Status"] for r in file_rows]).value_counts()
 
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Total Files", len(file_rows))
+    c2.metric("Safe", int(status_counts.get("SAFE", 0)))
+    c3.metric("Modified", int(status_counts.get("MODIFIED", 0)))
+    c4.metric("New", int(status_counts.get("NEW", 0)))
+    c5.metric("Deleted", int(status_counts.get("DELETED", 0)))
 
-st.subheader("Security Overview")
-
-col1, col2, col3, col4, col5 = st.columns(5)
-
-col1.metric("Total Files", len(file_results))
-col2.metric("Safe Files", safe_count)
-col3.metric("Modified", modified_count)
-col4.metric("New Files", new_count)
-col5.metric("Deleted", deleted_count)
-
-
-# ==============================
-# SEVERITY OVERVIEW
-# ==============================
-
-st.divider()
-st.subheader("🚦 Security Severity Overview")
-
-high_count = sum(
-    e["Severity"] == "HIGH" for e in events
-)
-
-medium_count = sum(
-    e["Severity"] == "MEDIUM" for e in events
-)
-
-sev1, sev2, sev3 = st.columns(3)
-
-sev1.metric("🔴 HIGH", high_count)
-sev2.metric("🟠 MEDIUM", medium_count)
-sev3.metric("🟢 SAFE FILES", safe_count)
+    with st.expander("Show every monitored file"):
+        st.dataframe(file_rows, use_container_width=True, hide_index=True)
 
 
 # ==============================
-# FILE INTEGRITY STATUS
+# CHANGE HISTORY: COUNTS BY TYPE
 # ==============================
 
 st.divider()
-st.subheader("📁 File Integrity Status")
+st.subheader("📊 Change History")
 
-if file_results:
+counts = filtered["event"].value_counts()
+
+k1, k2, k3, k4, k5 = st.columns(5)
+k1.metric("Total Changes", len(filtered))
+k2.metric("🟠 New", int(counts.get("NEW", 0)))
+k3.metric("🔴 Modified", int(counts.get("MODIFIED", 0)))
+k4.metric("🟣 Deleted", int(counts.get("DELETED", 0)))
+k5.metric("🚨 Tampered", int(counts.get("BASELINE TAMPERED", 0)))
+
+if filtered.empty:
+    st.info("No change events for these filters yet. Run `python main.py watch` and edit a file.")
+else:
+    left, right = st.columns([2, 1])
+
+    with left:
+        span = filtered["time"].max() - filtered["time"].min()
+        freq, label = (("10s", "10 seconds") if span <= pd.Timedelta(minutes=15)
+                       else ("min", "minute") if span <= pd.Timedelta(hours=3)
+                       else ("h", "hour") if span <= pd.Timedelta(days=3)
+                       else ("D", "day"))
+        st.markdown(f"**⏱️ Timeline (changes per {label})**")
+        timeline = (
+            filtered.assign(bucket=filtered["time"].dt.floor(freq))
+            .groupby(["bucket", "event"]).size()
+            .unstack(fill_value=0)
+        )
+        # include empty time slots so gaps are visible, and use text labels
+        # so the bars are drawn wide
+        full_range = pd.date_range(timeline.index.min(), timeline.index.max(), freq=freq)
+        if len(full_range) <= 200:
+            timeline = timeline.reindex(full_range, fill_value=0)
+        fmt = {"10s": "%H:%M:%S", "min": "%H:%M", "h": "%m-%d %H:00", "D": "%Y-%m-%d"}[freq]
+        timeline.index = timeline.index.strftime(fmt)
+        st.bar_chart(
+            timeline,
+            color=[TYPE_COLORS[c] for c in timeline.columns],
+        )
+
+    with right:
+        st.markdown("**Counts by type**")
+        by_type = counts.reindex(reports.EVENT_TYPES, fill_value=0)
+        st.bar_chart(by_type, color="#3b82f6", horizontal=True)
+
+    st.markdown("**🔥 Most changed files**")
     st.dataframe(
-        file_results,
-        use_container_width=True,
-        hide_index=True
+        filtered["file"].value_counts().head(5).rename_axis("File").reset_index(name="Changes"),
+        use_container_width=True, hide_index=True,
     )
-else:
-    st.info("No files found in the monitored folder.")
 
 
 # ==============================
-# DELETED FILES HISTORY
+# LATEST CHANGES
 # ==============================
 
 st.divider()
-st.subheader("🗑️ Deleted Files History")
+st.subheader("🚨 Latest Changes")
 
-deleted_events = [
-    event for event in events
-    if event["Event"] == "DELETED"
-]
-
-if deleted_events:
-    st.error(
-        f"⚠️ {len(deleted_events)} file deletion event(s) recorded."
-    )
-
-    st.dataframe(
-        list(reversed(deleted_events[-20:])),
-        use_container_width=True,
-        hide_index=True
-    )
-
-else:
-    st.success("No deleted files recorded.")
-
-
-# ==============================
-# SECURITY EVENT HISTORY
-# ==============================
-
-st.divider()
-st.subheader("🚨 Security Event History")
-
-event_col1, event_col2, event_col3 = st.columns(3)
-
-event_col1.metric("Total Events", len(events))
-
-event_col2.metric(
-    "Modification Events",
-    sum(e["Event"] == "MODIFIED" for e in events)
-)
-
-event_col3.metric(
-    "Deletion Events",
-    len(deleted_events)
-)
-
-if events:
-    st.dataframe(
-        list(reversed(events[-20:])),
-        use_container_width=True,
-        hide_index=True
-    )
-else:
+if filtered.empty:
     st.info("No security events recorded yet.")
+else:
+    latest = filtered.head(25).rename(columns={
+        "time": "Time", "event": "Event", "file": "File", "severity": "Severity",
+        "old_hash": "Old SHA-256", "new_hash": "New SHA-256",
+    })
+    st.dataframe(latest, use_container_width=True, hide_index=True)
 
 
 # ==============================
-# EVENT SUMMARY
+# MONITORING ERRORS
+# ==============================
+
+errors = [m for m in messages if m["level"] in ("ERROR", "CRITICAL")]
+
+if errors:
+    st.divider()
+    st.subheader("⚠️ Monitoring Errors")
+    st.dataframe(pd.DataFrame(errors[-20:]).iloc[::-1], use_container_width=True, hide_index=True)
+
+
+# ==============================
+# INTEGRITY REPORT
 # ==============================
 
 st.divider()
-st.subheader("📊 Security Event Summary")
+st.subheader("📝 Integrity Report")
+st.caption("Builds a report from filewatch.log and saves it in the reports/ folder.")
 
-event_summary = {
-    "NEW": sum(e["Event"] == "NEW" for e in events),
-    "MODIFIED": sum(e["Event"] == "MODIFIED" for e in events),
-    "DELETED": len(deleted_events)
-}
+log_events, log_messages = reports.parse_log(APP_LOG_FILE)
 
-st.bar_chart(event_summary)
+b1, b2 = st.columns(2)
+
+with b1:
+    if st.button("📄 Generate HTML report"):
+        path = reports.generate_report(log_events, log_messages, REPORTS_DIR, "html", signature)
+        st.success(f"Saved: reports/{path.name}")
+        st.download_button("⬇️ Download HTML report", path.read_bytes(),
+                           file_name=path.name, mime="text/html")
+
+with b2:
+    if st.button("📝 Generate Markdown report"):
+        path = reports.generate_report(log_events, log_messages, REPORTS_DIR, "md", signature)
+        st.success(f"Saved: reports/{path.name}")
+        st.download_button("⬇️ Download Markdown report", path.read_bytes(),
+                           file_name=path.name, mime="text/markdown")
 
 
 # ==============================

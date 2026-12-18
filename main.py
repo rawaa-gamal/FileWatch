@@ -13,6 +13,7 @@ from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 import integrity
+import reports
 
 
 # =====================================
@@ -27,6 +28,8 @@ LOG_FILE = BASE_DIR / "security.log"          # used by the dashboard
 APP_LOG_FILE = BASE_DIR / "filewatch.log"     # Week 3: structured log
 CONFIG_FILE = BASE_DIR / "config.json"        # Week 3: ignore list + interval
 KEY_FILE = BASE_DIR / ".filewatch.key"        # Week 3: HMAC secret (never commit)
+DB_FILE = BASE_DIR / "events.db"             # Week 4: SQLite event store
+REPORTS_DIR = BASE_DIR / "reports"           # Week 4: generated reports
 
 CONFIG = integrity.load_config(CONFIG_FILE)
 NOTIFY = True
@@ -160,6 +163,12 @@ def log_event(event, filename, old_hash=None, new_hash=None):
 
     except OSError as error:
         logger.error("Cannot write security.log: %s", error)
+
+    try:
+        reports.add_event(DB_FILE, event, filename, old_hash, new_hash)
+
+    except Exception as error:  # the database must never stop the monitor
+        logger.error("Cannot write events.db: %s", error)
 
 
 # =====================================
@@ -589,6 +598,44 @@ def start_monitoring(baseline):
 
 
 # =====================================
+# REPORT COMMAND (Week 4)
+# =====================================
+
+def baseline_status_text():
+    try:
+        key = integrity.load_or_create_key(KEY_FILE)
+        return integrity.verify_baseline(BASELINE_FILE, key)
+    except OSError:
+        return "unknown"
+
+
+def make_report(fmt="html"):
+    """Build an integrity report from filewatch.log. Returns the file paths."""
+
+    events, messages = reports.parse_log(APP_LOG_FILE)
+    reports.import_log(DB_FILE, APP_LOG_FILE)
+
+    formats = ["html", "md"] if fmt == "both" else [fmt]
+    status = baseline_status_text()
+
+    paths = [
+        reports.generate_report(events, messages, REPORTS_DIR, f, status)
+        for f in formats
+    ]
+
+    counts = reports.count_by_type(events)
+    logger.info("Integrity report generated: %s", ", ".join(p.name for p in paths))
+
+    print(f"{GREEN}[SUCCESS] Report generated from {APP_LOG_FILE.name} "
+          f"({len(events)} events){RESET}")
+    print("          " + " | ".join(f"{k}: {v}" for k, v in counts.items()))
+    for p in paths:
+        print(f"[FILE] {p}")
+
+    return paths
+
+
+# =====================================
 # MAIN FUNCTION
 # =====================================
 
@@ -604,10 +651,16 @@ def main(argv=None):
         "command",
         nargs="?",
         default="watch",
-        choices=["baseline", "check", "watch", "monitor"],
+        choices=["baseline", "check", "watch", "monitor", "report"],
         help="baseline = save + sign hashes | check = compare once | "
              "watch = check every N seconds (default) | "
-             "monitor = real-time file events with watchdog"
+             "monitor = real-time file events with watchdog | "
+             "report = build an integrity report from filewatch.log"
+    )
+
+    parser.add_argument(
+        "--format", choices=["html", "md", "both"], default="html",
+        help="report format (default: html)"
     )
 
     parser.add_argument(
@@ -633,6 +686,10 @@ def main(argv=None):
 
         if args.command == "baseline":
             return 0 if create_baseline() is not None else 2
+
+        if args.command == "report":
+            make_report(args.format)
+            return 0
 
         if not BASELINE_FILE.exists():
             print("[INFO] No baseline found. Creating one first...")

@@ -32,6 +32,8 @@ def project(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "LOG_FILE", tmp_path / "security.log")
     monkeypatch.setattr(main, "APP_LOG_FILE", tmp_path / "filewatch.log")
     monkeypatch.setattr(main, "KEY_FILE", tmp_path / ".filewatch.key")
+    monkeypatch.setattr(main, "DB_FILE", tmp_path / "events.db")
+    monkeypatch.setattr(main, "REPORTS_DIR", tmp_path / "reports")
     monkeypatch.setattr(main, "CONFIG", {"interval": 0, "ignore": ["*.tmp", ".git"]})
     monkeypatch.setattr(main, "NOTIFY", False)
     monkeypatch.setattr(main, "desktop_notify", lambda *a: None)

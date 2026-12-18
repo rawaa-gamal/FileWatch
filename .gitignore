@@ -8,3 +8,7 @@ __pycache__/
 .filewatch.key
 baseline.json.sig
 filewatch.log
+
+# Week 4
+events.db
+reports/
