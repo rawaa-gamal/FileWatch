@@ -77,7 +77,14 @@ def load_baseline():
         with open(BASELINE_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
 
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+
+        # Week 2 baseline stores {"hash", "size", "mtime"}; Week 1 stored the hash only.
+        return {
+            name: value["hash"] if isinstance(value, dict) else value
+            for name, value in data.items()
+        }
 
     except (OSError, json.JSONDecodeError):
         return {}
@@ -89,12 +96,12 @@ def scan_files():
     if not TEST_FOLDER.is_dir():
         return None
 
-    for path in sorted(TEST_FOLDER.iterdir()):
+    for path in sorted(TEST_FOLDER.rglob("*")):
         if path.is_file():
             file_hash = hash_file(path)
 
             if file_hash is not None:
-                files[path.name] = file_hash
+                files[path.relative_to(TEST_FOLDER).as_posix()] = file_hash
 
     return files
 

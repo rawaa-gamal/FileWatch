@@ -1,12 +1,14 @@
 
-import hashlib
-import json
+import argparse
+import sys
 import time
 from pathlib import Path
 from datetime import datetime
 
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
+
+import integrity
 
 
 # =====================================
@@ -74,146 +76,114 @@ def log_event(event, filename, old_hash=None, new_hash=None):
 # SHA-256 HASHING
 # =====================================
 
-def hash_file(path):
-    """Calculate SHA-256 using file chunks."""
+hash_file = integrity.hash_file
 
-    sha256 = hashlib.sha256()
+
+# =====================================
+# FILE SCANNING (includes subfolders)
+# =====================================
+
+def relative_name(path):
+    """Return the file path relative to the monitored folder (e.g. sub/a.txt)."""
+
+    return Path(path).resolve().relative_to(TEST_FOLDER.resolve()).as_posix()
+
+
+def is_inside_monitored(path):
+    """True if path is inside the monitored folder or any of its subfolders."""
 
     try:
-        with open(path, "rb") as file:
+        relative_name(path)
+        return True
+    except ValueError:
+        return False
 
-            while chunk := file.read(4096):
-                sha256.update(chunk)
-
-        return sha256.hexdigest()
-
-    except OSError:
-        return None
-
-
-# =====================================
-# FILE SCANNING
-# =====================================
 
 def scan_folder():
-    """Calculate hashes for files in the monitored folder."""
+    """Return {relative_path: sha256} for every file, including subfolders."""
 
-    hashes = {}
+    snapshot = integrity.build_snapshot(TEST_FOLDER)
 
-    if not TEST_FOLDER.is_dir():
+    if snapshot is None:
         print("[ERROR] Test folder does not exist.")
         return None
 
-    for path in sorted(TEST_FOLDER.iterdir()):
-
-        if path.is_file():
-
-            file_hash = hash_file(path)
-
-            if file_hash is not None:
-                hashes[path.name] = file_hash
-
-    return hashes
+    return {path: info["hash"] for path, info in snapshot.items()}
 
 
 # =====================================
 # BASELINE MANAGEMENT
 # =====================================
 
-def save_baseline(hashes):
+def create_baseline():
+    """BASELINE command: save hashes, size and modified time to baseline.json."""
+
+    snapshot = integrity.build_snapshot(TEST_FOLDER)
+
+    if snapshot is None:
+        print("[ERROR] Test folder does not exist.")
+        return None
 
     try:
-        with open(BASELINE_FILE, "w", encoding="utf-8") as file:
-
-            json.dump(hashes, file, indent=4)
-
-        print("[SUCCESS] Original baseline saved.")
+        integrity.save_baseline(snapshot, BASELINE_FILE)
+        print(f"[SUCCESS] Baseline saved: {len(snapshot)} files -> {BASELINE_FILE.name}")
 
     except OSError as error:
         print(f"[ERROR] Cannot save baseline: {error}")
+        return None
+
+    return snapshot
 
 
 def load_baseline():
 
     try:
-        with open(BASELINE_FILE, "r", encoding="utf-8") as file:
+        return integrity.load_baseline(BASELINE_FILE)
 
-            data = json.load(file)
-
-        if not isinstance(data, dict):
-            raise ValueError("Invalid baseline format.")
-
-        return data
-
-    except (OSError, json.JSONDecodeError, ValueError) as error:
+    except (OSError, ValueError) as error:
 
         print(f"[ERROR] Cannot load baseline: {error}")
+        print("[TIP] Run: python main.py baseline")
         return None
 
 
 # =====================================
-# INITIAL INTEGRITY CHECK
+# CHECK COMMAND (Week 2)
 # =====================================
 
-def check_initial_changes(baseline):
-    """Compare current files with the original baseline."""
+def run_check(baseline, alerts=False):
+    """Compare the folder with the baseline and print a report.
 
-    current_files = scan_folder()
+    Returns True if changes were found.
+    """
 
-    if current_files is None:
-        return
+    current = integrity.build_snapshot(TEST_FOLDER)
 
-    print("\n[INFO] Checking existing files...\n")
+    if current is None:
+        print("[ERROR] Test folder does not exist.")
+        return False
 
-    for filename, old_hash in baseline.items():
+    changes = integrity.compare(baseline, current)
 
-        if filename not in current_files:
+    print("\n==========================================")
+    print("       FILEWATCH - CHANGE REPORT")
+    print("==========================================")
+    print(integrity.format_report(changes, baseline, current))
 
-            security_alert(
-                "DELETED",
-                filename,
-                old_hash=old_hash
-            )
+    events = (
+        [("NEW", p, None, current[p]["hash"]) for p in changes["added"]]
+        + [("MODIFIED", p, baseline[p]["hash"], current[p]["hash"]) for p in changes["modified"]]
+        + [("DELETED", p, baseline[p]["hash"], None) for p in changes["deleted"]]
+    )
 
-            log_event(
-                "DELETED",
-                filename,
-                old_hash=old_hash
-            )
+    for event, path, old_hash, new_hash in events:
 
-        elif current_files[filename] != old_hash:
+        if alerts:
+            security_alert(event, path, old_hash=old_hash, new_hash=new_hash)
 
-            new_hash = current_files[filename]
+        log_event(event, path, old_hash=old_hash, new_hash=new_hash)
 
-            security_alert(
-                "MODIFIED",
-                filename,
-                old_hash=old_hash,
-                new_hash=new_hash
-            )
-
-            log_event(
-                "MODIFIED",
-                filename,
-                old_hash=old_hash,
-                new_hash=new_hash
-            )
-
-    for filename, new_hash in current_files.items():
-
-        if filename not in baseline:
-
-            security_alert(
-                "NEW",
-                filename,
-                new_hash=new_hash
-            )
-
-            log_event(
-                "NEW",
-                filename,
-                new_hash=new_hash
-            )
+    return bool(events)
 
 
 # =====================================
@@ -232,7 +202,11 @@ class FileWatchHandler(FileSystemEventHandler):
         """Detect new or modified files."""
 
         path = Path(path)
-        name = path.name
+
+        if not is_inside_monitored(path):
+            return
+
+        name = relative_name(path)
 
         # Allow file operations to finish.
         time.sleep(0.5)
@@ -277,9 +251,11 @@ class FileWatchHandler(FileSystemEventHandler):
     def record_deletion(self, filename):
         """Record deletion using the last known SHA-256."""
 
+        baseline_info = self.baseline.get(filename) or {}
+
         old_hash = self.current_hashes.pop(
             filename,
-            self.baseline.get(filename)
+            baseline_info.get("hash")
         )
 
         if old_hash is None:
@@ -327,16 +303,14 @@ class FileWatchHandler(FileSystemEventHandler):
         source = Path(event.src_path)
         destination = Path(event.dest_path)
 
-        monitored_folder = TEST_FOLDER.resolve()
-
-        source_inside = source.parent.resolve() == monitored_folder
-        destination_inside = destination.parent.resolve() == monitored_folder
+        source_inside = is_inside_monitored(source)
+        destination_inside = is_inside_monitored(destination)
 
         # File moved outside the monitored folder.
         # On macOS, moving a file to Trash can trigger this event.
         if source_inside and not destination_inside:
 
-            self.record_deletion(source.name)
+            self.record_deletion(relative_name(source))
             return
 
         # File moved into the monitored folder.
@@ -348,8 +322,8 @@ class FileWatchHandler(FileSystemEventHandler):
         # File renamed inside the monitored folder.
         if source_inside and destination_inside:
 
-            if source.name != destination.name:
-                self.record_deletion(source.name)
+            if source != destination:
+                self.record_deletion(relative_name(source))
 
             self.check_file(destination)
 
@@ -358,9 +332,10 @@ class FileWatchHandler(FileSystemEventHandler):
         if event.is_directory:
             return
 
-        filename = Path(event.src_path).name
+        if not is_inside_monitored(event.src_path):
+            return
 
-        self.record_deletion(filename)
+        self.record_deletion(relative_name(event.src_path))
 
 
 # =====================================
@@ -376,7 +351,7 @@ def start_monitoring(baseline):
     observer.schedule(
         event_handler,
         str(TEST_FOLDER),
-        recursive=False
+        recursive=True
     )
 
     observer.start()
@@ -385,7 +360,7 @@ def start_monitoring(baseline):
     print("       FILEWATCH - REAL-TIME MONITOR")
     print("==========================================")
 
-    print("[INFO] Monitoring:", TEST_FOLDER)
+    print("[INFO] Monitoring:", TEST_FOLDER, "(including subfolders)")
     print("[INFO] SHA-256 evidence logging enabled.")
     print("[INFO] File deletion and move detection enabled.")
     print("[INFO] Watching for file changes...")
@@ -409,36 +384,49 @@ def start_monitoring(baseline):
 # MAIN FUNCTION
 # =====================================
 
-def main():
+def main(argv=None):
+
+    parser = argparse.ArgumentParser(
+        description="FileWatch - File Integrity Monitor"
+    )
+
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="monitor",
+        choices=["baseline", "check", "monitor"],
+        help="baseline = save hashes | check = compare once | "
+             "monitor = check then watch in real time (default)"
+    )
+
+    args = parser.parse_args(argv)
 
     print("\n==========================================")
     print("       FILEWATCH - INTEGRITY MONITOR")
     print("==========================================")
 
-    current_hashes = scan_folder()
-
-    if current_hashes is None:
-        return
+    if args.command == "baseline":
+        return 0 if create_baseline() is not None else 2
 
     if not BASELINE_FILE.exists():
+        print("[INFO] No baseline found. Creating one first...")
+        if create_baseline() is None:
+            return 2
 
-        save_baseline(current_hashes)
+    baseline = load_baseline()
 
-        baseline = current_hashes
+    if baseline is None:
+        return 2
 
-        print("[INFO] First scan completed.")
+    if args.command == "check":
+        changed = run_check(baseline)
+        return 1 if changed else 0
 
-    else:
-
-        baseline = load_baseline()
-
-        if baseline is None:
-            return
-
-    check_initial_changes(baseline)
-
+    # monitor: initial check with alerts, then real-time watching
+    run_check(baseline, alerts=True)
     start_monitoring(baseline)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
