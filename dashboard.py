@@ -6,11 +6,14 @@ from datetime import datetime
 
 import streamlit as st
 
+import integrity
+
 
 BASE_DIR = Path(__file__).resolve().parent
 TEST_FOLDER = BASE_DIR / "test_folder"
 BASELINE_FILE = BASE_DIR / "baseline.json"
 LOG_FILE = BASE_DIR / "security.log"
+CONFIG = integrity.load_config(BASE_DIR / "config.json")
 
 
 st.set_page_config(
@@ -97,11 +100,13 @@ def scan_files():
         return None
 
     for path in sorted(TEST_FOLDER.rglob("*")):
-        if path.is_file():
+        relative = path.relative_to(TEST_FOLDER).as_posix()
+
+        if path.is_file() and not integrity.is_ignored(relative, CONFIG["ignore"]):
             file_hash = hash_file(path)
 
             if file_hash is not None:
-                files[path.relative_to(TEST_FOLDER).as_posix()] = file_hash
+                files[relative] = file_hash
 
     return files
 

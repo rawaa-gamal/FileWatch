@@ -3,3 +3,8 @@ __pycache__/
 *.pyc
 .DS_Store
 .pytest_cache/
+
+# Week 3
+.filewatch.key
+baseline.json.sig
+filewatch.log

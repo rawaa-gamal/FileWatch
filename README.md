@@ -22,7 +22,14 @@ It also provides real-time security alerts and a web-based dashboard for monitor
 - **Subfolder Support (Week 2):** Scans and watches the folder recursively using relative paths.
 - **Baseline & Check Commands (Week 2):** Save a baseline on demand, then compare the folder against it.
 - **Change Report (Week 2):** Separate ADDED / MODIFIED / DELETED sections with file size and modified time.
-- **Automated Tests (Week 2):** 10 pytest tests using temporary folders.
+- **Continuous Watch (Week 3):** `watch` command checks the folder every N seconds and alerts each change once.
+- **Structured Logging (Week 3):** Every event is written with a timestamp and level to `filewatch.log` using Python's `logging` module.
+- **Ignore Rules (Week 3):** `config.json` holds patterns like `*.tmp` and `.git` (matched with `fnmatch`) that never trigger alerts.
+- **Robust Error Handling (Week 3):** Permission errors and files that disappear mid-scan are logged and skipped; the monitor keeps running.
+- **Coloured Alerts + Desktop Notifications (Week 3):** Red/yellow terminal alerts and a macOS/Linux notification for every change.
+- **Clean Exit (Week 3):** Ctrl+C stops the monitor with a goodbye message, no traceback.
+- **HMAC-Signed Baseline (Week 3 stretch):** `baseline.json` is signed with HMAC-SHA256 so tampering with the baseline itself is detected.
+- **Automated Tests:** 27 pytest tests using temporary folders.
 
 ## 3. Technologies Used
 
@@ -39,15 +46,18 @@ It also provides real-time security alerts and a web-based dashboard for monitor
 ```text
 FileWatch/
 │
-├── main.py            # CLI: baseline / check / monitor
-├── integrity.py       # Core logic: snapshot, compare, report
+├── main.py            # CLI: baseline / check / watch / monitor
+├── integrity.py       # Core logic: snapshot, compare, report, ignore, HMAC
+├── config.json        # Ignore patterns + watch interval
+├── filewatch.log      # Structured log (created at runtime, not committed)
 ├── dashboard.py       # Streamlit dashboard
 ├── baseline.json
 ├── security.log
 ├── requirements.txt
 │
 ├── tests/
-│   └── test_integrity.py
+│   ├── test_integrity.py   # Week 2
+│   └── test_week3.py       # Week 3
 │
 ├── test_folder/
 │   ├── file4.txt
@@ -110,13 +120,62 @@ Example output:
     file6.txt  | last size: 27 bytes | last modified: 2026-12-13 07:52:27
 ```
 
-### Start the real-time monitor
+### Watch continuously (Week 3)
 
 ```bash
-python main.py            # same as: python main.py monitor
+python main.py watch                 # checks every 5 seconds (from config.json)
+python main.py watch --interval 2    # custom interval
+python main.py watch --no-notify     # terminal alerts only
+python main.py                       # same as: python main.py watch
 ```
 
-Runs a check first, then watches the folder and its subfolders in real time.
+Every change is shown as a coloured alert, sent as a desktop notification and logged to `filewatch.log`:
+
+```text
+2026-12-18 08:26:41 | INFO     | Watch started (interval=1.0s)
+2026-12-18 08:26:43 | WARNING  | MODIFIED | file4.txt | OLD_SHA256=8c7d... | NEW_SHA256=f277...
+2026-12-18 08:26:45 | INFO     | Monitor stopped by user (Ctrl+C)
+```
+
+Press **Ctrl+C** to stop cleanly.
+
+### Real-time monitor (watchdog)
+
+```bash
+python main.py monitor
+```
+
+Uses the `watchdog` library to react to file events instantly (same ignore rules and error handling).
+
+### Ignore rules
+
+Edit `config.json`:
+
+```json
+{
+    "interval": 5,
+    "ignore": ["*.tmp", "*.swp", "*~", ".DS_Store", ".git", "__pycache__"]
+}
+```
+
+A path is ignored if the whole path or any folder in it matches a pattern, so `.git` also ignores `.git/config`.
+Many editors save by writing a temp file first; ignoring `*.tmp`, `*.swp` and `*~` removes that noise.
+
+### Error handling
+
+| Problem | What FileWatch does |
+|---|---|
+| Permission denied on a file or folder | Logs an ERROR and skips it, keeps monitoring |
+| File deleted while it is being scanned | Skips it silently |
+| A whole scan fails | Logs the error and retries on the next interval |
+| Broken `config.json` | Logs a warning and uses safe defaults |
+
+### HMAC-signed baseline (stretch goal)
+
+`python main.py baseline` writes `baseline.json.sig`, an HMAC-SHA256 of the baseline using a secret key
+(from the `FILEWATCH_KEY` environment variable, or `.filewatch.key` which is created automatically and git-ignored).
+Before every `check` / `watch`, the signature is verified. If an attacker edits `baseline.json` to hide their changes,
+FileWatch shows **BASELINE TAMPERED** and refuses to continue.
 
 ### How change detection works
 
@@ -142,7 +201,10 @@ python -m streamlit run dashboard.py
 pytest -v
 ```
 
-10 tests using pytest's `tmp_path` fixture: unchanged folder, added, modified, deleted, subfolders, change inside a subfolder, baseline save/load, folder moved, old Week 1 baseline format, and size/time in the report.
+27 tests using pytest's `tmp_path` fixture.
+
+- **Week 2:** unchanged folder, added, modified, deleted, subfolders, baseline save/load, folder moved, size/time in report.
+- **Week 3:** ignore patterns, ignored files never alert, config fallback, permission errors, files disappearing mid-scan, watch survives a failed scan, edit during watch is logged and alerted, each change alerted once, Ctrl+C exits cleanly, HMAC detects a tampered baseline.
 
 ## 8. Manual Security Testing
 

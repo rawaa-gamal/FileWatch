@@ -1,0 +1,15 @@
+{
+    "interval": 5,
+    "ignore": [
+        "*.tmp",
+        "*.swp",
+        "*.swx",
+        "*~",
+        ".DS_Store",
+        ".git",
+        "__pycache__",
+        "*.pyc",
+        ".~lock.*",
+        "~$*"
+    ]
+}

@@ -1,12 +1,85 @@
-"""Core integrity logic for FileWatch (Week 2: Baseline and Change Detection).
+"""Core integrity logic for FileWatch.
+
+Week 2: baseline and change detection.
+Week 3: ignore rules, robust error handling, HMAC-signed baseline.
 
 Pure functions with no global paths, so they are easy to test with pytest.
 """
 
+import fnmatch
 import hashlib
+import hmac
 import json
+import logging
+import os
+import secrets
 from datetime import datetime
 from pathlib import Path
+
+logger = logging.getLogger("filewatch")
+
+DEFAULT_CONFIG = {
+    "interval": 5,
+    "ignore": [
+        "*.tmp", "*.swp", "*.swx", "*~", ".DS_Store",
+        ".git", "__pycache__", "*.pyc", ".~lock.*", "~$*",
+    ],
+}
+
+
+# =====================================
+# CONFIG & IGNORE RULES (Week 3)
+# =====================================
+
+def load_config(config_file):
+    """Load config.json. Missing or broken file -> safe defaults."""
+
+    config = {"interval": DEFAULT_CONFIG["interval"],
+              "ignore": list(DEFAULT_CONFIG["ignore"])}
+
+    try:
+        with open(config_file, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        if isinstance(data.get("ignore"), list):
+            config["ignore"] = [str(p) for p in data["ignore"]]
+
+        if isinstance(data.get("interval"), (int, float)) and data["interval"] > 0:
+            config["interval"] = data["interval"]
+
+    except FileNotFoundError:
+        pass
+
+    except (OSError, json.JSONDecodeError, AttributeError) as error:
+        logger.warning("Cannot read config %s (%s). Using defaults.", config_file, error)
+
+    return config
+
+
+def is_ignored(relative_path, patterns):
+    """True if the path, or any folder in it, matches an ignore pattern.
+
+    Examples with patterns ["*.tmp", ".git"]:
+        notes.tmp        -> ignored
+        .git/config      -> ignored (a folder in the path matches)
+        sub/report.txt   -> not ignored
+    """
+
+    if not patterns:
+        return False
+
+    relative_path = Path(relative_path).as_posix()
+    parts = relative_path.split("/")
+
+    for pattern in patterns:
+
+        if fnmatch.fnmatch(relative_path, pattern):
+            return True
+
+        if any(fnmatch.fnmatch(part, pattern) for part in parts):
+            return True
+
+    return False
 
 
 def hash_file(path):
@@ -25,11 +98,13 @@ def hash_file(path):
         return None
 
 
-def build_snapshot(folder):
+def build_snapshot(folder, ignore=None):
     """Walk the folder INCLUDING subfolders.
 
-    Returns {relative_path: {"hash", "size", "mtime"}}.
-    Relative paths (with "/") keep the baseline valid if the folder moves.
+    Returns {relative_path: {"hash", "size", "mtime"}}, or None if the folder
+    does not exist. Ignored paths are skipped. Files that cannot be read
+    (permission denied) are logged and skipped. Files that disappear while
+    scanning are skipped. The scan never crashes because of one bad file.
     """
 
     folder = Path(folder)
@@ -37,27 +112,65 @@ def build_snapshot(folder):
     if not folder.is_dir():
         return None
 
+    ignore = ignore or []
     snapshot = {}
 
-    for path in sorted(folder.rglob("*")):
+    def on_walk_error(error):
+        logger.error("Cannot open folder %s: %s", error.filename, error.strerror)
 
-        if not path.is_file():
-            continue
+    for current_dir, dirs, files in os.walk(folder, onerror=on_walk_error):
 
-        file_hash = hash_file(path)
+        current_dir = Path(current_dir)
 
-        if file_hash is None:
-            continue
+        # Do not even enter ignored folders like .git
+        dirs[:] = sorted(
+            d for d in dirs
+            if not is_ignored((current_dir / d).relative_to(folder).as_posix(), ignore)
+        )
 
-        stat = path.stat()
+        for name in sorted(files):
 
-        snapshot[path.relative_to(folder).as_posix()] = {
-            "hash": file_hash,
-            "size": stat.st_size,
-            "mtime": stat.st_mtime,
-        }
+            path = current_dir / name
+            relative = path.relative_to(folder).as_posix()
+
+            if is_ignored(relative, ignore):
+                continue
+
+            try:
+                stat = path.stat()
+                file_hash = _hash_or_raise(path)
+
+            except FileNotFoundError:
+                logger.info("File disappeared during scan: %s", relative)
+                continue
+
+            except PermissionError:
+                logger.error("Permission denied, skipping: %s", relative)
+                continue
+
+            except OSError as error:
+                logger.error("Cannot read %s: %s", relative, error)
+                continue
+
+            snapshot[relative] = {
+                "hash": file_hash,
+                "size": stat.st_size,
+                "mtime": stat.st_mtime,
+            }
 
     return snapshot
+
+
+def _hash_or_raise(path):
+    """Like hash_file, but raises OSError so the caller can log the reason."""
+
+    sha256 = hashlib.sha256()
+
+    with open(path, "rb") as file:
+        while chunk := file.read(4096):
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
 
 
 def save_baseline(snapshot, baseline_file):
@@ -142,3 +255,60 @@ def format_report(changes, old, new):
         )
 
     return "\n".join(lines)
+
+
+# =====================================
+# HMAC-SIGNED BASELINE (Week 3 stretch goal)
+# =====================================
+
+def load_or_create_key(key_file):
+    """Secret key for HMAC. Uses FILEWATCH_KEY env var, else a local key file."""
+
+    env_key = os.environ.get("FILEWATCH_KEY")
+
+    if env_key:
+        return env_key.encode("utf-8")
+
+    key_file = Path(key_file)
+
+    if key_file.exists():
+        return key_file.read_text(encoding="utf-8").strip().encode("utf-8")
+
+    key = secrets.token_hex(32)
+    key_file.write_text(key, encoding="utf-8")
+
+    try:
+        os.chmod(key_file, 0o600)  # only the owner can read the key
+    except OSError:
+        pass
+
+    return key.encode("utf-8")
+
+
+def signature_path(baseline_file):
+    return Path(str(baseline_file) + ".sig")
+
+
+def sign_baseline(baseline_file, key):
+    """Write an HMAC-SHA256 signature of the baseline file next to it."""
+
+    data = Path(baseline_file).read_bytes()
+    signature = hmac.new(key, data, hashlib.sha256).hexdigest()
+    signature_path(baseline_file).write_text(signature, encoding="utf-8")
+    return signature
+
+
+def verify_baseline(baseline_file, key):
+    """Return "valid", "missing" (no signature yet) or "tampered"."""
+
+    sig_file = signature_path(baseline_file)
+
+    if not sig_file.exists():
+        return "missing"
+
+    data = Path(baseline_file).read_bytes()
+    expected = hmac.new(key, data, hashlib.sha256).hexdigest()
+    stored = sig_file.read_text(encoding="utf-8").strip()
+
+    # compare_digest avoids timing attacks
+    return "valid" if hmac.compare_digest(expected, stored) else "tampered"

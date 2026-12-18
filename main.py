@@ -1,5 +1,9 @@
 
 import argparse
+import logging
+import platform
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -19,22 +23,99 @@ BASE_DIR = Path(__file__).resolve().parent
 
 TEST_FOLDER = BASE_DIR / "test_folder"
 BASELINE_FILE = BASE_DIR / "baseline.json"
-LOG_FILE = BASE_DIR / "security.log"
+LOG_FILE = BASE_DIR / "security.log"          # used by the dashboard
+APP_LOG_FILE = BASE_DIR / "filewatch.log"     # Week 3: structured log
+CONFIG_FILE = BASE_DIR / "config.json"        # Week 3: ignore list + interval
+KEY_FILE = BASE_DIR / ".filewatch.key"        # Week 3: HMAC secret (never commit)
+
+CONFIG = integrity.load_config(CONFIG_FILE)
+NOTIFY = True
+
+logger = logging.getLogger("filewatch")
 
 
 # =====================================
-# SECURITY ALERTS
+# STRUCTURED LOGGING (Week 3)
 # =====================================
+
+def setup_logging():
+    """Log every event with a timestamp to filewatch.log."""
+
+    logger.setLevel(logging.INFO)
+
+    already = any(
+        isinstance(h, logging.FileHandler)
+        and Path(h.baseFilename) == APP_LOG_FILE.resolve()
+        for h in logger.handlers
+    )
+
+    if not already:
+        handler = logging.FileHandler(APP_LOG_FILE, encoding="utf-8")
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s | %(levelname)-8s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        ))
+        logger.addHandler(handler)
+
+    # Errors (permission denied, etc.) are also shown in the terminal.
+    if not any(type(h) is logging.StreamHandler for h in logger.handlers):
+        console = logging.StreamHandler()
+        console.setLevel(logging.ERROR)
+        console.setFormatter(logging.Formatter(f"{YELLOW}[%(levelname)s]{RESET} %(message)s"))
+        logger.addHandler(console)
+
+
+# =====================================
+# SECURITY ALERTS (coloured + desktop notification)
+# =====================================
+
+RED = "\033[91m"
+YELLOW = "\033[93m"
+GREEN = "\033[92m"
+MAGENTA = "\033[95m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+EVENT_COLORS = {
+    "NEW": YELLOW,
+    "MODIFIED": RED,
+    "DELETED": RED,
+    "BASELINE TAMPERED": MAGENTA,
+}
+
+
+def desktop_notify(title, message):
+    """Best-effort desktop notification. Never crashes the monitor."""
+
+    if not NOTIFY:
+        return
+
+    try:
+        system = platform.system()
+
+        if system == "Darwin":
+            script = f'display notification "{message}" with title "{title}" sound name "Glass"'
+            subprocess.run(["osascript", "-e", script], timeout=3,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        elif system == "Linux" and shutil.which("notify-send"):
+            subprocess.run(["notify-send", title, message], timeout=3,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    except (OSError, subprocess.SubprocessError):
+        pass
+
 
 def security_alert(event, filename, old_hash=None, new_hash=None):
-    """Display a detailed security alert."""
+    """Display a detailed, coloured security alert."""
 
+    color = EVENT_COLORS.get(event, RED)
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    print("\n" + "!" * 60)
+    print("\n" + color + "!" * 60)
     print("\a", end="")
 
-    print(f"[SECURITY ALERT] {event}")
+    print(f"{BOLD}[SECURITY ALERT] {event}{RESET}{color}")
     print(f"[TIME] {timestamp}")
     print(f"[FILE] {filename}")
 
@@ -44,7 +125,9 @@ def security_alert(event, filename, old_hash=None, new_hash=None):
     if new_hash:
         print(f"[NEW SHA-256] {new_hash}")
 
-    print("!" * 60 + "\n")
+    print("!" * 60 + RESET + "\n")
+
+    desktop_notify(f"FileWatch: {event}", filename)
 
 
 # =====================================
@@ -52,12 +135,19 @@ def security_alert(event, filename, old_hash=None, new_hash=None):
 # =====================================
 
 def log_event(event, filename, old_hash=None, new_hash=None):
-    """Save security events and SHA-256 evidence."""
+    """Save security events and SHA-256 evidence.
 
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    Writes to filewatch.log (logging module) and security.log (dashboard).
+    """
 
     old_value = old_hash or "N/A"
     new_value = new_hash or "N/A"
+
+    level = logging.CRITICAL if event == "BASELINE TAMPERED" else logging.WARNING
+    logger.log(level, "%s | %s | OLD_SHA256=%s | NEW_SHA256=%s",
+               event, filename, old_value, new_value)
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as log_file:
@@ -69,7 +159,7 @@ def log_event(event, filename, old_hash=None, new_hash=None):
             )
 
     except OSError as error:
-        print(f"[ERROR] Cannot write log: {error}")
+        logger.error("Cannot write security.log: %s", error)
 
 
 # =====================================
@@ -80,7 +170,7 @@ hash_file = integrity.hash_file
 
 
 # =====================================
-# FILE SCANNING (includes subfolders)
+# FILE SCANNING (includes subfolders, skips ignored paths)
 # =====================================
 
 def relative_name(path):
@@ -99,10 +189,23 @@ def is_inside_monitored(path):
         return False
 
 
+def is_ignored(path):
+    """True if a path inside the monitored folder matches the ignore list."""
+
+    try:
+        return integrity.is_ignored(relative_name(path), CONFIG["ignore"])
+    except ValueError:
+        return True
+
+
+def take_snapshot():
+    return integrity.build_snapshot(TEST_FOLDER, CONFIG["ignore"])
+
+
 def scan_folder():
     """Return {relative_path: sha256} for every file, including subfolders."""
 
-    snapshot = integrity.build_snapshot(TEST_FOLDER)
+    snapshot = take_snapshot()
 
     if snapshot is None:
         print("[ERROR] Test folder does not exist.")
@@ -112,13 +215,13 @@ def scan_folder():
 
 
 # =====================================
-# BASELINE MANAGEMENT
+# BASELINE MANAGEMENT (HMAC-signed)
 # =====================================
 
 def create_baseline():
-    """BASELINE command: save hashes, size and modified time to baseline.json."""
+    """BASELINE command: save hashes, size and modified time, then sign it."""
 
-    snapshot = integrity.build_snapshot(TEST_FOLDER)
+    snapshot = take_snapshot()
 
     if snapshot is None:
         print("[ERROR] Test folder does not exist.")
@@ -126,13 +229,45 @@ def create_baseline():
 
     try:
         integrity.save_baseline(snapshot, BASELINE_FILE)
-        print(f"[SUCCESS] Baseline saved: {len(snapshot)} files -> {BASELINE_FILE.name}")
+        key = integrity.load_or_create_key(KEY_FILE)
+        integrity.sign_baseline(BASELINE_FILE, key)
 
     except OSError as error:
+        logger.error("Cannot save baseline: %s", error)
         print(f"[ERROR] Cannot save baseline: {error}")
         return None
 
+    logger.info("Baseline saved and signed: %d files", len(snapshot))
+    print(f"{GREEN}[SUCCESS] Baseline saved and HMAC-signed: "
+          f"{len(snapshot)} files -> {BASELINE_FILE.name}{RESET}")
+
     return snapshot
+
+
+def verify_baseline_signature():
+    """Detect if baseline.json itself was tampered with. Returns True if safe."""
+
+    try:
+        key = integrity.load_or_create_key(KEY_FILE)
+        status = integrity.verify_baseline(BASELINE_FILE, key)
+
+    except OSError as error:
+        logger.error("Cannot verify baseline: %s", error)
+        return False
+
+    if status == "valid":
+        print(f"{GREEN}[OK] Baseline signature is valid.{RESET}")
+        return True
+
+    if status == "missing":
+        logger.warning("Baseline has no signature. Run: python main.py baseline")
+        return True
+
+    security_alert("BASELINE TAMPERED", BASELINE_FILE.name)
+    log_event("BASELINE TAMPERED", BASELINE_FILE.name)
+    print(f"{MAGENTA}[STOP] baseline.json was changed outside FileWatch. "
+          f"Re-create it only if you trust the current files.{RESET}")
+    return False
 
 
 def load_baseline():
@@ -148,32 +283,18 @@ def load_baseline():
 
 
 # =====================================
-# CHECK COMMAND (Week 2)
+# CHANGE REPORTING
 # =====================================
 
-def run_check(baseline, alerts=False):
-    """Compare the folder with the baseline and print a report.
+def report_changes(old, new, alerts=True):
+    """Alert and log every difference between two snapshots."""
 
-    Returns True if changes were found.
-    """
-
-    current = integrity.build_snapshot(TEST_FOLDER)
-
-    if current is None:
-        print("[ERROR] Test folder does not exist.")
-        return False
-
-    changes = integrity.compare(baseline, current)
-
-    print("\n==========================================")
-    print("       FILEWATCH - CHANGE REPORT")
-    print("==========================================")
-    print(integrity.format_report(changes, baseline, current))
+    changes = integrity.compare(old, new)
 
     events = (
-        [("NEW", p, None, current[p]["hash"]) for p in changes["added"]]
-        + [("MODIFIED", p, baseline[p]["hash"], current[p]["hash"]) for p in changes["modified"]]
-        + [("DELETED", p, baseline[p]["hash"], None) for p in changes["deleted"]]
+        [("NEW", p, None, new[p]["hash"]) for p in changes["added"]]
+        + [("MODIFIED", p, old[p]["hash"], new[p]["hash"]) for p in changes["modified"]]
+        + [("DELETED", p, old[p]["hash"], None) for p in changes["deleted"]]
     )
 
     for event, path, old_hash, new_hash in events:
@@ -183,11 +304,91 @@ def run_check(baseline, alerts=False):
 
         log_event(event, path, old_hash=old_hash, new_hash=new_hash)
 
-    return bool(events)
+    return changes
+
+
+def run_check(baseline, alerts=False):
+    """CHECK command: compare once and print a report. True if changes."""
+
+    current = take_snapshot()
+
+    if current is None:
+        print("[ERROR] Test folder does not exist.")
+        return False
+
+    print("\n==========================================")
+    print("       FILEWATCH - CHANGE REPORT")
+    print("==========================================")
+
+    changes = report_changes(baseline, current, alerts=alerts)
+    print(integrity.format_report(changes, baseline, current))
+
+    return any(changes.values())
 
 
 # =====================================
-# REAL-TIME FILE MONITOR
+# WATCH COMMAND - checks every N seconds (Week 3)
+# =====================================
+
+def watch(baseline, interval, max_cycles=None):
+    """Check the folder every `interval` seconds until Ctrl+C.
+
+    Each change is alerted once: we compare against the previous scan,
+    not against the baseline every time.
+    """
+
+    print("\n==========================================")
+    print("       FILEWATCH - CONTINUOUS WATCH")
+    print("==========================================")
+    print(f"[INFO] Folder: {TEST_FOLDER} (including subfolders)")
+    print(f"[INFO] Checking every {interval} seconds")
+    print(f"[INFO] Ignoring: {', '.join(CONFIG['ignore'])}")
+    print(f"[INFO] Log file: {APP_LOG_FILE.name}")
+    print("[INFO] Press CTRL+C to stop.\n")
+
+    logger.info("Watch started (interval=%ss)", interval)
+
+    previous = take_snapshot()
+
+    if previous is None:
+        print("[ERROR] Test folder does not exist.")
+        return
+
+    # First, report anything that changed since the baseline.
+    first = report_changes(baseline, previous)
+
+    if not any(first.values()):
+        print(f"{GREEN}[SAFE] Folder matches the baseline. Watching...{RESET}")
+
+    cycles = 0
+
+    while max_cycles is None or cycles < max_cycles:
+
+        time.sleep(interval)
+        cycles += 1
+
+        try:
+            current = take_snapshot()
+
+        except Exception as error:  # never let one bad scan stop the monitor
+            logger.error("Scan failed, will retry: %s", error)
+            continue
+
+        if current is None:
+            logger.error("Monitored folder is missing: %s", TEST_FOLDER)
+            continue
+
+        changes = report_changes(previous, current)
+
+        if not any(changes.values()):
+            stamp = datetime.now().strftime("%H:%M:%S")
+            print(f"\r{GREEN}[{stamp}] No changes{RESET}", end="", flush=True)
+
+        previous = current
+
+
+# =====================================
+# REAL-TIME FILE MONITOR (watchdog, from Week 1)
 # =====================================
 
 class FileWatchHandler(FileSystemEventHandler):
@@ -203,17 +404,26 @@ class FileWatchHandler(FileSystemEventHandler):
 
         path = Path(path)
 
-        if not is_inside_monitored(path):
+        if not is_inside_monitored(path) or is_ignored(path):
             return
 
         name = relative_name(path)
 
-        # Allow file operations to finish.
+        # Editors often write a temp file first; wait for the save to finish.
         time.sleep(0.5)
 
-        new_hash = hash_file(path)
+        try:
+            new_hash = integrity._hash_or_raise(path)
 
-        if new_hash is None:
+        except FileNotFoundError:
+            return  # file disappeared (temp file) - not an error
+
+        except PermissionError:
+            logger.error("Permission denied, skipping: %s", name)
+            return
+
+        except OSError as error:
+            logger.error("Cannot read %s: %s", name, error)
             return
 
         old_hash = self.current_hashes.get(name)
@@ -259,12 +469,7 @@ class FileWatchHandler(FileSystemEventHandler):
         )
 
         if old_hash is None:
-
-            print(
-                f"[WARNING] Deleted file hash unavailable: {filename}"
-            )
-
-            return
+            return  # e.g. an editor temp file we never tracked
 
         security_alert(
             "DELETED",
@@ -280,21 +485,32 @@ class FileWatchHandler(FileSystemEventHandler):
 
         self.last_reported.pop(filename, None)
 
+    def _safe(self, func, *args):
+        """One bad event must never stop the monitor."""
+
+        try:
+            func(*args)
+        except Exception as error:
+            logger.error("Error handling file event: %s", error)
+
     def on_created(self, event):
 
         if event.is_directory:
             return
 
-        self.check_file(event.src_path)
+        self._safe(self.check_file, event.src_path)
 
     def on_modified(self, event):
 
         if event.is_directory:
             return
 
-        self.check_file(event.src_path)
+        self._safe(self.check_file, event.src_path)
 
     def on_moved(self, event):
+        self._safe(self._handle_move, event)
+
+    def _handle_move(self, event):
         """Detect files moved into or out of the monitored folder."""
 
         if event.is_directory:
@@ -303,8 +519,8 @@ class FileWatchHandler(FileSystemEventHandler):
         source = Path(event.src_path)
         destination = Path(event.dest_path)
 
-        source_inside = is_inside_monitored(source)
-        destination_inside = is_inside_monitored(destination)
+        source_inside = is_inside_monitored(source) and not is_ignored(source)
+        destination_inside = is_inside_monitored(destination) and not is_ignored(destination)
 
         # File moved outside the monitored folder.
         # On macOS, moving a file to Trash can trigger this event.
@@ -313,7 +529,8 @@ class FileWatchHandler(FileSystemEventHandler):
             self.record_deletion(relative_name(source))
             return
 
-        # File moved into the monitored folder.
+        # File moved into the monitored folder
+        # (also how many editors save: temp file -> real name).
         if destination_inside and not source_inside:
 
             self.check_file(destination)
@@ -332,15 +549,13 @@ class FileWatchHandler(FileSystemEventHandler):
         if event.is_directory:
             return
 
-        if not is_inside_monitored(event.src_path):
+        path = event.src_path
+
+        if not is_inside_monitored(path) or is_ignored(path):
             return
 
-        self.record_deletion(relative_name(event.src_path))
+        self._safe(self.record_deletion, relative_name(path))
 
-
-# =====================================
-# START MONITORING
-# =====================================
 
 def start_monitoring(baseline):
 
@@ -361,23 +576,16 @@ def start_monitoring(baseline):
     print("==========================================")
 
     print("[INFO] Monitoring:", TEST_FOLDER, "(including subfolders)")
-    print("[INFO] SHA-256 evidence logging enabled.")
-    print("[INFO] File deletion and move detection enabled.")
-    print("[INFO] Watching for file changes...")
+    print("[INFO] Ignoring:", ", ".join(CONFIG["ignore"]))
     print("[INFO] Press CTRL+C to stop.\n")
 
     try:
-
         while True:
             time.sleep(1)
 
-    except KeyboardInterrupt:
-
+    finally:
         observer.stop()
-
-        print("\n[INFO] Monitoring stopped.")
-
-    observer.join()
+        observer.join()
 
 
 # =====================================
@@ -386,6 +594,8 @@ def start_monitoring(baseline):
 
 def main(argv=None):
 
+    global NOTIFY
+
     parser = argparse.ArgumentParser(
         description="FileWatch - File Integrity Monitor"
     )
@@ -393,39 +603,66 @@ def main(argv=None):
     parser.add_argument(
         "command",
         nargs="?",
-        default="monitor",
-        choices=["baseline", "check", "monitor"],
-        help="baseline = save hashes | check = compare once | "
-             "monitor = check then watch in real time (default)"
+        default="watch",
+        choices=["baseline", "check", "watch", "monitor"],
+        help="baseline = save + sign hashes | check = compare once | "
+             "watch = check every N seconds (default) | "
+             "monitor = real-time file events with watchdog"
+    )
+
+    parser.add_argument(
+        "--interval", type=float, default=None,
+        help="seconds between checks for 'watch' (default from config.json)"
+    )
+
+    parser.add_argument(
+        "--no-notify", action="store_true",
+        help="disable desktop notifications"
     )
 
     args = parser.parse_args(argv)
+    NOTIFY = not args.no_notify
+
+    setup_logging()
 
     print("\n==========================================")
     print("       FILEWATCH - INTEGRITY MONITOR")
     print("==========================================")
 
-    if args.command == "baseline":
-        return 0 if create_baseline() is not None else 2
+    try:
 
-    if not BASELINE_FILE.exists():
-        print("[INFO] No baseline found. Creating one first...")
-        if create_baseline() is None:
+        if args.command == "baseline":
+            return 0 if create_baseline() is not None else 2
+
+        if not BASELINE_FILE.exists():
+            print("[INFO] No baseline found. Creating one first...")
+            if create_baseline() is None:
+                return 2
+
+        if not verify_baseline_signature():
+            return 3
+
+        baseline = load_baseline()
+
+        if baseline is None:
             return 2
 
-    baseline = load_baseline()
+        if args.command == "check":
+            return 1 if run_check(baseline) else 0
 
-    if baseline is None:
-        return 2
+        if args.command == "monitor":
+            run_check(baseline, alerts=True)
+            start_monitoring(baseline)
+            return 0
 
-    if args.command == "check":
-        changed = run_check(baseline)
-        return 1 if changed else 0
+        watch(baseline, args.interval or CONFIG["interval"])
+        return 0
 
-    # monitor: initial check with alerts, then real-time watching
-    run_check(baseline, alerts=True)
-    start_monitoring(baseline)
-    return 0
+    except KeyboardInterrupt:
+        # Ctrl+C: stop cleanly, no traceback.
+        logger.info("Monitor stopped by user (Ctrl+C)")
+        print(f"\n{GREEN}[INFO] FileWatch stopped. Goodbye!{RESET}")
+        return 0
 
 
 if __name__ == "__main__":
